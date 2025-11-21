@@ -1,12 +1,15 @@
 require('dotenv').config();
+const { PDFParse } = require("pdf-parse");
 const { HfInference } = require("@huggingface/inference");
 const { ChromaClient } = require("chromadb");
 const { DefaultEmbeddingFunction } = require('@chroma-core/default-embed');
 const foodItems = require('./FoodDataSet.js');
 
 const HF_API_KEY = process.env.HF_API_KEY;
-const collectionName = process.env.CHROMA_COLLECTION;
+// const collectionName = process.env.CHROMA_COLLECTION;
+const collectionName = 'recipe_food';
 const default_ef = new DefaultEmbeddingFunction();
+const filePath = "Chocolate-torte-Recipe.pdf";
 
 const client = new ChromaClient({
     ssl: false,
@@ -16,6 +19,33 @@ const client = new ChromaClient({
 });
 
 const hf = new HfInference(HF_API_KEY);
+
+const extractTextFromPDF = async (filePath) => {
+    try {
+        // const dataBuffer = fs.readFileSync(filePath);
+        const parser = new PDFParse({ url: filePath });
+        const data = await parser.getText();
+        const text = data.text.replace(/\n/g, " ").replace(/ +/g, " ");
+        return text;
+    } catch (err) {
+        console.error("Error extracting text from PDF:", err);
+        throw err;
+    }
+};
+
+const convertTextToEmbedding = async (text) => {
+    try {
+        const result = await hf.featureExtraction({
+          model: "sentence-transformers/all-MiniLM-L6-v2",
+          inputs: text,
+        });
+        // console.log("Embedding Result:", result);
+        return result; // Return the embedding array
+    } catch (err) {
+        console.error("Error converting text to embeddings:", err);
+        throw err;
+    }
+};
 
 async function generateEmbeddings(texts) {
     const results = await hf.featureExtraction({
@@ -88,42 +118,137 @@ async function performSimilaritySearch(collection, queryTerm, filterCriteria) {
     }
 }
 
-async function main() {
-    const query ="I want to eat vegan food";
+const promptUserInput = (query) => {
+    const rl = readline.createInterface({
+        input: process.stdin,
+        output: process.stdout,
+    });
+
+    return new Promise((resolve) =>
+        rl.question(query, (answer) => {
+            rl.close();
+            resolve(answer);
+        })
+    );
+};
+
+const extractIngredients = (text) => {
+    const ingredientsPattern = /Ingredients([\s\S]+?)For /i;
+    const ingredientsMatch = ingredientsPattern.exec(text);
+    if (ingredientsMatch) {
+        return ingredientsMatch[1].split(/[^a-zA-Z0-9]+/).map(item => item.trim().toLowerCase()).filter(item => item.length > 0);
+    }
+    return [];
+};
+
+const storeEmbeddingsInChromaDB = async (foodItems) => {
+    const foodEmbeddings = [];
+
+    const metadatas = foodItems.map(() => ({})); // Empty metadata objects
+
+    for (const item of foodItems) {
+        const embedding = await generateEmbeddings(item.food_ingredients.join(' ').toLowerCase());
+        foodEmbeddings.push(embedding);
+        // console.log(item.food_ingredients);
+    }
+
+    const ids = foodItems.map((_, index) => index.toString());
+    const foodTexts = foodItems.map(item => item.food_name);
+    try {
+        const collection = await client.getOrCreateCollection({ name: collectionName });
+        await collection.add({
+            ids: ids,
+            documents: foodTexts,
+            embeddings: foodEmbeddings
+        });
+        console.log("Stored embeddings in Chroma DB.");
+    } catch (error) {
+        console.error("Error storing embeddings in Chroma DB:", error);
+        throw error;
+    }
+};
+
+const main = async () => {
     try {
 
-        const collection = await client.getOrCreateCollection({
-            name: collectionName,
-            embeddingFunction: default_ef
-        });
+        await storeEmbeddingsInChromaDB(foodItems);
 
-        const uniqueIds = new Set();
-        foodItems.forEach((food, index) => {
-            while (uniqueIds.has(food.food_id.toString())) {
-                food.food_id = `${food.food_id}_${index}`;
+        // Extract and process the recipe PDF
+        const filePath = await promptUserInput("Enter the path to the recipe PDF: ");
+        const text = await extractTextFromPDF(filePath);
+        const ingredients = extractIngredients(text);
+  
+        if (ingredients.length > 0) {
+
+            console.log("Extracted Ingredients:", ingredients);
+  
+            // Generate embedding for the extracted ingredients
+            const recipeEmbedding = await generateEmbeddings(ingredients.join(' ').toLowerCase());
+  
+            // Query Chroma DB for similar recipes
+            const collection = await chroma.getCollection({ name: collectionName });
+            const results = await collection.query({
+                queryEmbeddings: [recipeEmbedding],
+                n: 5, // Get top 5 similar items
+            });
+  
+            // console.log("Chroma DB Query Results:", results);
+            if (results.ids.length > 0 && results.ids[0].length > 0) {
+                console.log("Recommended Recipes:");
+                results.ids[0].forEach((id, index) => {
+                    const recommendedItem = foodItems[parseInt(id)];
+                    console.log(`Top ${index + 1} Recommended Item ==> ${recommendedItem.food_name}`);
+                });
+            } else {
+              console.log("No similar recipes found.");
             }
-            uniqueIds.add(food.food_id.toString());
-        });
+        } else {
+            console.log("No ingredients found in the recipe.");
+        }
 
-        const foodTexts = foodItems.map((food) => `${food.food_name}. ${food.food_description}. Ingredients: ${food.food_ingredients.join(", ")}`);
-        const embeddingsData = await generateEmbeddings(foodTexts);
+    } catch (err) {
 
-        const results = await collection.upsert({
-            ids: foodItems.map((food) => food.food_id.toString()),
-            documents: foodTexts,
-            embeddings: embeddingsData,
-        });
+      console.error("An error occurred:", err);
 
-        const filterCriteria = await extractFilterCriteria(query);
-
-        // console.log('Filter Criteria:', filterCriteria);
-        const initialResults = await performSimilaritySearch(collection, query, filterCriteria);
-        initialResults.slice(0, 5).forEach((item, index) => {
-            console.log(`Top ${index + 1} Recommended Food Name: ${item.food_name}`);
-        });
-    } catch (error) {
-        console.error("Error:", error);
     }
-}
+};
+
+// async function main() {
+//     const query ="I want to eat vegan food";
+//     try {
+// 
+//         const collection = await client.getOrCreateCollection({
+//             name: collectionName,
+//             embeddingFunction: default_ef
+//         });
+// 
+//         const uniqueIds = new Set();
+//         foodItems.forEach((food, index) => {
+//             while (uniqueIds.has(food.food_id.toString())) {
+//                 food.food_id = `${food.food_id}_${index}`;
+//             }
+//             uniqueIds.add(food.food_id.toString());
+//         });
+// 
+//         const foodTexts = foodItems.map((food) => `${food.food_name}. ${food.food_description}. Ingredients: ${food.food_ingredients.join(", ")}`);
+//         const embeddingsData = await generateEmbeddings(foodTexts);
+// 
+//         const results = await collection.upsert({
+//             ids: foodItems.map((food) => food.food_id.toString()),
+//             documents: foodTexts,
+//             embeddings: embeddingsData,
+//         });
+// 
+//         const filterCriteria = await extractFilterCriteria(query);
+// 
+//         // console.log('Filter Criteria:', filterCriteria);
+//         const initialResults = await performSimilaritySearch(collection, query, filterCriteria);
+//         initialResults.slice(0, 5).forEach((item, index) => {
+//             console.log(`Top ${index + 1} Recommended Food Name: ${item.food_name}`);
+//         });
+//     } catch (error) {
+//         console.error("Error:", error);
+//     }
+// }
 
 main();
