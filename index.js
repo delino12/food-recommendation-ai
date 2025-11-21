@@ -1,48 +1,49 @@
 require('dotenv').config();
-const { connectToMongoDB, closeMongoDBConnection, MONGO_COLLECTION } = require('./util');
 const { HfInference } = require("@huggingface/inference");
-
 const { ChromaClient } = require("chromadb");
-const client = new ChromaClient();
-
-const HF_API_KEY = process.env.HF_API_KEY;
-const hf = new HfInference(HF_API_KEY);
-
+const { DefaultEmbeddingFunction } = require('@chroma-core/default-embed');
 const foodItems = require('./FoodDataSet.js');
 
-const collectionName = MONGO_COLLECTION;
+const HF_API_KEY = process.env.HF_API_KEY;
+const collectionName = process.env.CHROMA_COLLECTION;
+const default_ef = new DefaultEmbeddingFunction();
 
-function cosineSimilarity(vecA, vecB) {
-    const dotProduct = vecA.reduce((sum, val, i) => sum + val * vecB[i], 0);
-    const magnitudeA = Math.sqrt(vecA.reduce((sum, val) => sum + val * val, 0));
-    const magnitudeB = Math.sqrt(vecB.reduce((sum, val) => sum + val * val, 0));
-    return dotProduct / (magnitudeA * magnitudeB);
+const client = new ChromaClient({
+    ssl: false,
+    host: "localhost",
+    port: 8000,
+    headers: {}
+});
+
+const hf = new HfInference(HF_API_KEY);
+
+async function generateEmbeddings(texts) {
+    const results = await hf.featureExtraction({
+        model: "sentence-transformers/all-MiniLM-L6-v2",
+        inputs: texts,
+    });
+    return results;
 }
 
 async function classifyText(text, labels) {
-
-    const responses = await hf.zeroShotClassification({
+    const response = await hf.zeroShotClassification({
         model: "facebook/bart-large-mnli",
-        inputs: text, 
+        inputs: text,
         parameters: {
-            candidate_labels: labels,
-        },
+            candidate_labels: labels
+        }
     });
 
-    return responses[0];
+    return response;
 }
 
 async function extractFilterCriteria(query) {
     const criteria = { diet: null, cuisine: null };
-  
     const dietLabels = ["vegan", "non-vegan", "vegetarian", "non-vegetarian", "pescatarian", "omnivore", "paleo", "ketogenic"];
     const cuisineLabels = ["chinese", "indian", "japanese"];
-  
     const dietResult = await classifyText(query, dietLabels);
-
     const highestDietScoreLabel = dietResult.label;
     const dietScore = dietResult.score;
-
     // Only apply diet criteria if the score is very high (e.g., > 0.8)
     if (dietScore > 0.8) {
         criteria.diet = highestDietScoreLabel;
@@ -50,134 +51,78 @@ async function extractFilterCriteria(query) {
         const cuisineResult = await classifyText(query, cuisineLabels);
         const highestCuisineScoreLabel = cuisineResult.label;
         const cuisineScore = cuisineResult.score;
-  
         // Only apply cuisine criteria if the score is very high (e.g., > 0.8)
         if (cuisineScore > 0.8) {
             criteria.cuisine = highestCuisineScoreLabel;
         }
     }
-    
     console.log('Extracted Filter Criteria:', criteria);
     return criteria;
 }
 
-async function generateEmbeddings(texts) {
-    const results = await hf.featureExtraction({
-        model: "sentence-transformers/all-MiniLM-L12-v2",
-        inputs: texts,
-    });
-
-    return results;
-}
-
-// async function performSimilaritySearchViaChromaDB(collection, queryTerm, filterCriteria) {
-//     try {
-//         const queryEmbedding = await generateEmbeddings([queryTerm]);
-//         console.log(filterCriteria);
-//       
-//         const results = await collection.query({
-//             collection: collectionName,
-//             queryEmbeddings: queryEmbedding,
-//             n: 5,
-//         });
-//   
-//         if (!results || results.length === 0) {
-//             console.log(`No food items found similar to "${queryTerm}"`);
-//             return [];
-//         }
-//   
-//         let topFoodItems = results.ids[0].map((id, index) => {
-//             return {
-//                 id,
-//                 score: results.distances[0][index],
-//                 food_name: foodItems.find(item => item.food_id.toString() === id).food_name,
-//                 food_description: foodItems.find(item => item.food_id.toString() === id).food_description
-//             };
-//         }).filter(Boolean);
-// 
-//       return topFoodItems.sort((a, b) => a.score - b.score);
-//     
-//     } catch (error) {
-//       
-//       console.error("Error during similarity search:", error);
-//       return [];
-//     }
-// }
-
-async function performSimilaritySearchViaMongoDB(collection, queryTerm, filterCriteria) {
+async function performSimilaritySearch(collection, queryTerm, filterCriteria) {
     try {
         const queryEmbedding = await generateEmbeddings([queryTerm]);
         console.log(filterCriteria);
-
-
-        const documents = await collection.find({}).toArray();
-
-        const scoredDocs = documents.map((doc) => {
-            const score = cosineSimilarity(queryEmbedding, doc.embedding);
-            return { ...doc, score };
+        const results = await collection.query({
+            collection: collectionName,
+            queryEmbeddings: queryEmbedding,
+            n: 5,
         });
-
-        scoredDocs.sort((a, b) => b.score - a.score);
-
-        return scoredDocs.slice(0, 5);
-
+        if (!results || results.length === 0) {
+            console.log(`No food items found similar to "${queryTerm}"`);
+            return [];
+        }
+        let topFoodItems = results.ids[0].map((id, index) => {
+            return {
+                id,
+                score: results.distances[0][index],
+                food_name: foodItems.find(item => item.food_id.toString() === id).food_name,
+                food_description: foodItems.find(item => item.food_id.toString() === id).food_description
+            };
+        }).filter(Boolean);
+        return topFoodItems.sort((a, b) => a.score - b.score);
     } catch (error) {
-      
-      console.error("Error during similarity search:", error);
-      return [];
+        console.error("Error during similarity search:", error);
+        return [];
     }
 }
 
 async function main() {
+    const query ="I want to eat vegan food";
     try {
-        // Connect to MongoDB
-        const db = await connectToMongoDB();
-        const collection = db.collection(MONGO_COLLECTION);
 
-        // Ensure unique IDs
-//         const uniqueIds = new Set();
-//         foodItems.forEach((food, index) => {
-//             while (uniqueIds.has(food.food_id.toString())) {
-//                 food.food_id = `${food.food_id}_${index}`;
-//             }
-//             uniqueIds.add(food.food_id.toString());
-//         });
-// 
-//         // Prepare food texts
-//         const foodTexts = foodItems.map((food) => `${food.food_name}. ${food.food_description}. Ingredients: ${food.food_ingredients.join(", ")}`);
-// 
-//         // Generate embeddings for all food items
-//         const embeddingsData = await generateEmbeddings(foodTexts);
-// 
-//         // Create documents to insert
-//         const documents = foodItems.map((food, index) => ({
-//             food_id: food.food_id.toString(),
-//             food_name: food.food_name,
-//             food_description: food.food_description,
-//             food_ingredients: food.food_ingredients,
-//             text: foodTexts[index],
-//             embedding: embeddingsData[index],
-//         }));
+        const collection = await client.getOrCreateCollection({
+            name: collectionName,
+            embeddingFunction: default_ef
+        });
 
-        // Insert all documents into MongoDB
-        // const result = await collection.insertMany(documents);
-        // console.log(`Inserted ${result.insertedCount} food items into MongoDB.`);
+        const uniqueIds = new Set();
+        foodItems.forEach((food, index) => {
+            while (uniqueIds.has(food.food_id.toString())) {
+                food.food_id = `${food.food_id}_${index}`;
+            }
+            uniqueIds.add(food.food_id.toString());
+        });
 
-        console.log(`Searching ${MONGO_COLLECTION} schema.... for vectors`);
+        const foodTexts = foodItems.map((food) => `${food.food_name}. ${food.food_description}. Ingredients: ${food.food_ingredients.join(", ")}`);
+        const embeddingsData = await generateEmbeddings(foodTexts);
 
-        const query = "I want to eat vegan food";
+        const results = await collection.upsert({
+            ids: foodItems.map((food) => food.food_id.toString()),
+            documents: foodTexts,
+            embeddings: embeddingsData,
+        });
 
         const filterCriteria = await extractFilterCriteria(query);
-// 
-//         const initialResults = await performSimilaritySearchViaMongoDB(collection, query, filterCriteria);
-        // console.log(initialResults);
 
-        // initialResults.slice(0, 5).forEach((item, index) => {
-        //     console.log(`Top ${index + 1} Recommended Food Name ==>, ${item.food_name}`);
-        // });
-
+        // console.log('Filter Criteria:', filterCriteria);
+        const initialResults = await performSimilaritySearch(collection, query, filterCriteria);
+        initialResults.slice(0, 5).forEach((item, index) => {
+            console.log(`Top ${index + 1} Recommended Food Name: ${item.food_name}`);
+        });
     } catch (error) {
-      console.error("Error:", error);
+        console.error("Error:", error);
     }
 }
 

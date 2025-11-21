@@ -11,8 +11,9 @@
   "license": "ISC",
   "description": "",
   "dependencies": {
+    "@chroma-core/default-embed": "^0.1.9",
     "@huggingface/inference": "^4.13.3",
-    "chromadb": "^1.9.1",
+    "chromadb": "^3.1.5",
     "dotenv": "^17.2.3",
     "mongodb": "^7.0.0"
   }
