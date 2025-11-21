@@ -1,0 +1,19 @@
+{
+  "name": "food-project-practice",
+  "version": "1.0.0",
+  "main": "index.js",
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "type": "commonjs",
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "description": "",
+  "dependencies": {
+    "@huggingface/inference": "^4.13.3",
+    "chromadb": "^1.9.1",
+    "dotenv": "^17.2.3",
+    "mongodb": "^7.0.0"
+  }
+}
